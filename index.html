@@ -1,0 +1,247 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#4A90E2" />
+    <title>Cosense Proxy</title>
+    <link rel="manifest" href="./manifest.json" />
+    <link rel="icon" href="./icon-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="./icon-192.png" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="app-header">
+        <h1>Cosense Proxy</h1>
+        <p class="subtitle">Androidの共有からCosenseへ</p>
+      </header>
+
+      <section id="notice" class="notice" hidden></section>
+
+      <section id="settingsCard" class="card" aria-labelledby="settingsTitle">
+        <h2 id="settingsTitle">初期設定</h2>
+        <p>Cosenseのユーザー名（プロジェクト名）を設定してください。</p>
+        <div class="field">
+          <label for="username">ユーザー名</label>
+          <input id="username" type="text" inputmode="latin" placeholder="example" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="domain">ドメイン</label>
+          <select id="domain">
+            <option value="cosen">cosen.se</option>
+            <option value="scrapbox">scrapbox.io</option>
+          </select>
+        </div>
+        <div class="actions">
+          <button id="saveBtn" class="primary">保存</button>
+        </div>
+        <p id="saveStatus" class="muted" role="status"></p>
+      </section>
+
+      <section id="shareCard" class="card" aria-labelledby="shareTitle" hidden>
+        <h2 id="shareTitle">共有データ</h2>
+        <dl class="kv">
+          <dt>タイトル</dt>
+          <dd id="shareTitleText">(なし)</dd>
+          <dt>URL</dt>
+          <dd id="shareUrlText">(なし)</dd>
+          <dt>テキスト</dt>
+          <dd id="shareTextText" class="prewrap">(なし)</dd>
+        </dl>
+        <div class="actions">
+          <button id="openBtn" class="primary">Cosenseで開く</button>
+          <button id="cancelAutoBtn" class="secondary" hidden>自動リダイレクトを停止</button>
+        </div>
+        <p id="redirectHint" class="muted" hidden></p>
+      </section>
+
+      <footer class="app-footer">
+        <p class="muted">v1 • PWA enabled</p>
+      </footer>
+    </main>
+
+    <script>
+      (function () {
+        const LS_KEYS = {
+          user: 'cosense.username',
+          domain: 'cosense.domain', // 'cosen' | 'scrapbox'
+        };
+
+        const $ = (id) => document.getElementById(id);
+        const query = new URL(window.location.href).searchParams;
+        const path = window.location.pathname;
+
+        const settingsCard = $('settingsCard');
+        const shareCard = $('shareCard');
+        const notice = $('notice');
+
+        const titleIn = $('shareTitleText');
+        const urlIn = $('shareUrlText');
+        const textIn = $('shareTextText');
+
+        const usernameInput = $('username');
+        const domainSelect = $('domain');
+        const saveBtn = $('saveBtn');
+        const saveStatus = $('saveStatus');
+        const openBtn = $('openBtn');
+        const cancelAutoBtn = $('cancelAutoBtn');
+        const redirectHint = $('redirectHint');
+
+        // Load settings
+        const getUser = () => localStorage.getItem(LS_KEYS.user) || '';
+        const setUser = (v) => localStorage.setItem(LS_KEYS.user, v.trim());
+        const getDomain = () => localStorage.getItem(LS_KEYS.domain) || 'cosen';
+        const setDomain = (v) => localStorage.setItem(LS_KEYS.domain, v);
+
+        function formatNow() {
+          const d = new Date();
+          const pad = (n) => String(n).padStart(2, '0');
+          return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+        }
+
+        function sanitizeTitle(raw) {
+          if (!raw) return '';
+          return raw.replace(/[\n\r\t]/g, ' ').trim();
+        }
+
+        function buildCosenseUrl({ username, domain, title, url, text }) {
+          const base = domain === 'scrapbox' ? 'https://scrapbox.io' : 'https://cosen.se';
+          const safeTitle = sanitizeTitle(title) || `Shared ${formatNow()}`;
+          const titlePath = encodeURIComponent(safeTitle);
+          const bodyLines = [
+            `[${safeTitle}]`,
+            url || '',
+            '',
+            text || '',
+          ];
+            // Remove trailing empty lines
+          while (bodyLines.length && bodyLines[bodyLines.length - 1] === '') bodyLines.pop();
+          const body = bodyLines.join('\n');
+          const href = `${base}/${encodeURIComponent(username)}/${titlePath}?body=${encodeURIComponent(body)}`;
+          return href;
+        }
+
+        // Render functions
+        function show(el) { el.removeAttribute('hidden'); }
+        function hide(el) { el.setAttribute('hidden', ''); }
+        function toast(msg, type = 'info') {
+          notice.textContent = msg;
+          notice.className = `notice ${type}`;
+          show(notice);
+          setTimeout(() => hide(notice), 2200);
+        }
+
+        // Initialize settings form
+        usernameInput.value = getUser();
+        domainSelect.value = getDomain();
+
+        saveBtn.addEventListener('click', () => {
+          const val = usernameInput.value.trim();
+          if (!val) {
+            saveStatus.textContent = 'ユーザー名を入力してください。';
+            toast('保存に失敗しました。', 'error');
+            return;
+          }
+          setUser(val);
+          setDomain(domainSelect.value);
+          saveStatus.textContent = '保存しました。';
+          toast('設定を保存しました。', 'success');
+        });
+
+        // Parse potential share data
+        const shared = {
+          title: query.get('title') || '',
+          text: query.get('text') || '',
+          url: query.get('url') || '',
+        };
+
+        const hasShareParams = !!(shared.title || shared.text || shared.url);
+
+        let autoTimer = null;
+
+        function renderShareCard() {
+          // Set preview contents using textContent (escape)
+          titleIn.textContent = shared.title || '(なし)';
+          urlIn.textContent = shared.url || '(なし)';
+          textIn.textContent = shared.text || '(なし)';
+
+          const username = getUser();
+          const domain = getDomain();
+
+          if (!username) {
+            // Need settings first
+            show(settingsCard);
+            show(shareCard);
+            hide(cancelAutoBtn);
+            hide(redirectHint);
+            openBtn.disabled = true;
+            openBtn.textContent = 'ユーザー名を設定してください';
+            return;
+          }
+
+          // Ready to open
+          openBtn.disabled = false;
+          openBtn.textContent = 'Cosenseで開く';
+
+          const cosenseUrl = buildCosenseUrl({
+            username,
+            domain,
+            title: shared.title,
+            url: shared.url,
+            text: shared.text,
+          });
+
+          function go() {
+            window.location.href = cosenseUrl;
+          }
+
+          openBtn.onclick = go;
+
+          // Auto redirect after short delay
+          show(cancelAutoBtn);
+          show(redirectHint);
+          let countdown = 2; // seconds
+          redirectHint.textContent = `自動的に ${countdown} 秒後にリダイレクトします…`;
+          autoTimer = setInterval(() => {
+            countdown -= 1;
+            if (countdown <= 0) {
+              clearInterval(autoTimer);
+              autoTimer = null;
+              go();
+            } else {
+              redirectHint.textContent = `自動的に ${countdown} 秒後にリダイレクトします…`;
+            }
+          }, 1000);
+
+          cancelAutoBtn.onclick = () => {
+            if (autoTimer) {
+              clearInterval(autoTimer);
+              autoTimer = null;
+            }
+            hide(cancelAutoBtn);
+            redirectHint.textContent = '自動リダイレクトを停止しました。';
+          };
+        }
+
+        // Decide what to show
+        if (hasShareParams || path.endsWith('/share')) {
+          show(shareCard);
+          renderShareCard();
+        }
+
+        // Always show settings; keep it visible for easy change
+        show(settingsCard);
+
+        // Register Service Worker
+        if ('serviceWorker' in navigator) {
+          window.addEventListener('load', () => {
+            navigator.serviceWorker
+              .register('./sw.js')
+              .catch((err) => console.error('SW registration failed', err));
+          });
+        }
+      })();
+    </script>
+  </body>
+  </html>
